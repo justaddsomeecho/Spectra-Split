@@ -1,7 +1,7 @@
 from pathlib import Path
 import shutil,sys,subprocess
 src=Path(sys.base_prefix)
-out=Path('Spectra')
+out=Path('Spectra-Split')
 rt=out/'runtime'
 rt.mkdir(parents=True,exist_ok=True)
 for p in [src/'pythonw.exe',src/'python.exe',src/'LICENSE.txt',*src.glob('*.dll')]:
@@ -16,6 +16,6 @@ for p in (src/'Lib/site-packages').iterdir():
         else: shutil.copy(p,rt/p.relative_to(src))
 if Path('Sheet1.csv').exists(): shutil.copy('Sheet1.csv',out)
 shutil.copy('Spectra-Split.ico',out)
-subprocess.run([r'C:\Windows\Microsoft.NET\Framework64\v4.0.30319\csc.exe','/target:winexe','/win32icon:Spectra-Split.ico','/out:Spectra/Spectra-Split.exe','Launcher.cs'],check=True)
+subprocess.run([r'C:\Windows\Microsoft.NET\Framework64\v4.0.30319\csc.exe','/target:winexe','/win32icon:Spectra-Split.ico',f'/out:{out}/Spectra-Split.exe','Launcher.cs'],check=True)
 if Path('app.py').exists(): shutil.copy('app.py',out)
 
