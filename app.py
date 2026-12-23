@@ -423,7 +423,7 @@ def gui():
         canvas.get_tk_widget().pack(fill='both',expand=True,pady=6)
         return fig,fig.subplots()
     f=line(tabs[0])
-    path=field(f,'CSV',str(Path(__file__).with_name('Sheet1.csv').resolve()),48)
+    path=field(f,'CSV','',48)
     def browse():
         p=filedialog.askopenfilename(filetypes=[('Spectral CSV','*.csv')])
         if p:
@@ -431,8 +431,12 @@ def gui():
             preview()
     button(f,'Browse…',browse)
     button(f,'Preview',lambda:preview())
+    def csv_path():
+        if not path.get().strip():
+            raise ValueError('Select a CSV file to begin.')
+        return Path(path.get())
     def capture_inputs():
-        source=Path(path.get())
+        source=csv_path()
         return RunInputs(source,source.read_bytes(),int(count.get()),int(seed.get()),
                          source_unit.get(),unit.get(),baseline.get())
     def export_data(inputs=None):
@@ -507,7 +511,7 @@ def gui():
         return custom
     def preview():
         nonlocal wavelengths
-        try: display(read(path.get(),source_unit.get(),unit.get(),baseline.get()))
+        try: display(read(csv_path(),source_unit.get(),unit.get(),baseline.get()))
         except Exception as e:
             ax.clear()
             wavelengths=None
@@ -645,7 +649,7 @@ def gui():
             raise ValueError('\n'.join(errors))
         return parameters
     def check_files():
-        try: t=read(path.get(),source_unit.get(),unit.get())[1]
+        try: t=read(csv_path(),source_unit.get(),unit.get())[1]
         except (ValueError,OSError): t=None
         validate_custom(t)
     def add_custom():
