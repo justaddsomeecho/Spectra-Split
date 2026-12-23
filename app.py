@@ -10,6 +10,7 @@ if Path('runtime/tcl').is_dir():
     os.environ['TK_LIBRARY']='runtime/tcl/tk8.6'
 from concurrent.futures import CancelledError, ThreadPoolExecutor
 from queue import SimpleQueue
+from statistics import mean
 from threading import Event
 import numpy as np
 from scipy.optimize import curve_fit
@@ -18,7 +19,7 @@ from sklearn.cross_decomposition import PLSRegression
 from sklearn.linear_model import LinearRegression
 from sklearn.metrics import r2_score
 import matplotlib as mpl
-from scipy.stats import gaussian_kde
+from scipy.stats import gaussian_kde, t as student_t
 from matplotlib.figure import Figure
 mpl.rcParams['svg.fonttype']='none'
 
@@ -250,6 +251,45 @@ def pls_loo_scores(X,y,limit,cancel=None):
         raise ValueError('Non-finite cross-validation scores.')
     return scores
 
+def mlr_pvalues(reg, X, y):
+    """Two-sided OLS slope tests conditional on the fitted temperature predictors."""
+    p=np.full(X.shape[1],np.nan)
+    rank=reg.rank_
+    df=len(y)-rank-1  # intercept
+    if df<=0 or rank==0:
+        return p
+    residual_norm=np.linalg.norm(y-reg.predict(X))
+    if residual_norm<=np.finfo(float).eps*max(X.shape)*np.linalg.norm(y):
+        return p
+    # Centering accounts for the intercept. Use the same rank as LinearRegression.
+    _,s,vt=np.linalg.svd(X-X.mean(axis=0),full_matrices=False)
+    basis=vt[:rank]
+    se=residual_norm/np.sqrt(df)*np.linalg.norm(basis/s[:rank,None],axis=0)
+    # A slope is identifiable only if its coordinate lies in the row space.
+    null_component=np.eye(X.shape[1])-basis.T@basis
+    valid=(np.linalg.norm(null_component,axis=0)<1e-10)&(se>0)
+    p[valid]=2*student_t.sf(np.abs(reg.coef_[valid])/se[valid],df)
+    return p
+
+def mlr_summary(headers,body):
+    for i in range(1,len(headers)-2,2):
+        name=headers[i]
+        values=[row[i+1] for row in body if np.isfinite(row[i+1])]
+        if not values:
+            yield f'{name} = N/A',False
+            continue
+        p=mean(values)
+        text=f'{name} = {p:.8g}'
+        if len(values)<len(body):
+            text+=f' ({len(values)} of {len(body)} splits)'
+        if p>0.05:
+            text+=f'    the parameter {name} p-value exceeds 0.05'
+        yield text,p>0.05
+
+def mlr_coefficients(row):
+    # The export pairs each slope with its p-value. Show only slopes in the table.
+    return [row[0],*row[1:-2:2],*row[-2:]]
+
 def analyze(data,n,seed,rows,selected,limit,bounds=None,unit='K',use_mlr=True,use_pls=True,custom=(),
             *,cancel=None,progress=None):
     w,t,X=data
@@ -296,7 +336,8 @@ def analyze(data,n,seed,rows,selected,limit,bounds=None,unit='K',use_mlr=True,us
             reg=LinearRegression().fit(F[tr],t[tr])
             ml_pred=reg.predict(F)
             lm=mae(ml_pred[te])
-            mlr.append([j,*reg.coef_,reg.intercept_,lm])
+            pvalues=mlr_pvalues(reg,F[tr],t[tr])
+            mlr.append([j,*[v for pair in zip(reg.coef_,pvalues) for v in pair],reg.intercept_,lm])
             outputs['MLR']=ml_pred
         if use_pls:
             try:
@@ -315,7 +356,8 @@ def analyze(data,n,seed,rows,selected,limit,bounds=None,unit='K',use_mlr=True,us
         predictions.append((t,tr,te,outputs))
         errors.append([j,*[mae(y[te]) for y in outputs.values()]]+([k] if use_pls else []))
     return [(['Split','Parameter' if custom else 'Ratio',f'Function (T in {unit})','a','b','c','R²'],cal),
-            (['Split',*[names[i] for i in selected],f'Intercept ({unit})',f'MAE ({unit})' ] if use_mlr else [],mlr),
+            (['Split',*[h for i in selected for h in (names[i],f'{names[i]} p-value')],
+              f'Intercept ({unit})',f'MAE ({unit})'] if use_mlr else [],mlr),
             (['Split','Best LV',f'LOO MAE ({unit})',f'Test MAE ({unit})',*[f'CV {i+1} LV ({unit})' for i in range(len(scores))]] if use_pls else [],pls),
             (['Split',*[f'MAE_{s} ({unit})' for s in outputs]]+(['PLS_n_comp'] if use_pls else []),errors)],predictions
 
@@ -342,7 +384,7 @@ def draw_predictions(fig,split,record,choice,unit='K'):
     fig.supylabel(f'Predicted temperature ({unit})',fontsize=11)
 
 def coefficient_shares(rows,split=None):
-    weights=np.abs(np.asarray(rows,dtype=float)[:,1:-2])
+    weights=np.abs(np.asarray(rows,dtype=float)[:,1:-2:2])
     if split is not None:
         weights=weights[[split]]
     totals=weights.sum(axis=1)
@@ -558,7 +600,10 @@ def gui():
             active=flag.get()
             state='normal' if active else 'disabled'
             page=tabs[i+2]
-            for frame in page.winfo_children():
+            frames=page.winfo_children()
+            if page==tabs[2]:
+                frames.append(summary_box)
+            for frame in frames:
                 if not isinstance(frame,ttk.Frame) or frame in (toggles[i].master,pie_bar):
                     continue
                 for widget in frame.winfo_children():
@@ -696,7 +741,32 @@ def gui():
     pie_view=ttk.Combobox(pie_bar,width=20,state='disabled')
     pie_view.pack(side='left',padx=8)
     label(pie_bar,'Percentages use absolute coefficients and exclude the intercept.')
-    pie_fig,pie_ax=plot(tabs[2])
+    mlr_results=ttk.Frame(tabs[2])
+    mlr_results.pack(fill='both',expand=True)
+    mlr_results.columnconfigure((0,1),weight=1,uniform='halves')
+    mlr_results.rowconfigure(1,weight=1)
+    chart_box=ttk.Frame(mlr_results)
+    chart_box.grid(row=0,column=0,rowspan=2,sticky='nsew',padx=(0,6))
+    pie_fig,pie_ax=plot(chart_box)
+    summary_box=ttk.Frame(mlr_results)
+    summary_box.grid(row=0,column=1,sticky='ew',padx=(6,0),pady=(6,0))
+    ttk.Label(summary_box,text='Mean p-values across splits').pack(anchor='w',pady=(0,4))
+    summary_text=tk.Text(summary_box,height=3,width=40,wrap='word',font=('Segoe UI',10),
+                         relief='flat',padx=6,state='disabled')
+    summary_scroll=ttk.Scrollbar(summary_box,command=summary_text.yview)
+    summary_scroll.pack(side='right',fill='y')
+    summary_text.configure(yscrollcommand=summary_scroll.set)
+    summary_text.tag_configure('high_p',foreground='#c00000')
+    summary_text.pack(fill='x',expand=True)
+    def refresh_summary(headers,body):
+        summary_text.configure(state='normal')
+        summary_text.delete('1.0','end')
+        for index,(text,warning) in enumerate(mlr_summary(headers,body)):
+            if index:
+                summary_text.insert('end','\n',())
+            summary_text.insert('end',text,('high_p',) if warning else ())
+        summary_text.yview_moveto(0)
+        summary_text.configure(state='disabled')
     def pie_prompt():
         pie_fig.set_facecolor('white' if mlr_enabled.get() else muted)
         pie_ax.clear()
@@ -720,7 +790,7 @@ def gui():
                 colors=colors,autopct=lambda pct:f'{pct:.1f}%' if pct>=7 else '',
                 pctdistance=.65,wedgeprops={'edgecolor':'white','linewidth':2},
                 textprops={'color':'white','weight':'bold','fontsize':11})
-            labels=[f'{name}    {share:.1%}' for name,share in zip(headers[1:-2],shares)]
+            labels=[f'{name}    {share:.1%}' for name,share in zip(headers[1:-2:2],shares)]
             pie_ax.legend(wedges,labels,loc='center left',bbox_to_anchor=(1,.5),
                           frameon=False,ncol=1+len(labels)//9)
     def refresh_pie(*args):
@@ -978,9 +1048,13 @@ def gui():
     for b in exports: b.config(state='disabled')
     tables=[]
     for page in [*tabs[1:5],custom_page]:
-        box=ttk.Frame(page)
-        box.pack(fill='both',expand=False,pady=8)
-        table=ttk.Treeview(box,show='headings',height=4 if page==tabs[1] else 6)
+        if page==tabs[2]:
+            box=ttk.Frame(mlr_results)
+            box.grid(row=1,column=1,sticky='nsew',padx=(6,0),pady=6)
+        else:
+            box=ttk.Frame(page)
+            box.pack(fill='both',expand=False,pady=8)
+        table=ttk.Treeview(box,show='headings',height=4 if page in tabs[1:3] else 6)
         for orient,side,fill in [('horizontal','bottom','x'),('vertical','right','y')]:
             axis='x' if fill=='x' else 'y'
             scroll=ttk.Scrollbar(box,orient=orient,command=getattr(table,axis+'view'))
@@ -1039,6 +1113,7 @@ def gui():
             try:
                 result,predictions=job.result()
                 completed=inputs
+                refresh_summary(*result[1])
                 has_mlr=bool(result[1][0])
                 if has_mlr:
                     pie_fig.set_facecolor('white')
@@ -1061,6 +1136,9 @@ def gui():
                     if table is tables[-1] and headers[-1]=='PLS_n_comp':
                         headers=headers[:-1]
                         body=[row[:-1] for row in body]
+                    if table is tables[1] and headers:
+                        headers=mlr_coefficients(headers)
+                        body=map(mlr_coefficients,body)
                     table.configure(columns=list(range(len(headers))))
                     for column,h in enumerate(headers):
                         table.heading(column,text=h)
